@@ -140,3 +140,17 @@ test('unsupported effort never launches a CLI or falls back to another account',
   await assert.rejects(service.reserve({ model:'common', reasoningEffort:'ultra' }, 'a'));
   assert.equal(starts, 0);
 });
+
+test('quota failure blocks only the exhausted profile and reports cooldown', async t=>{
+  const {service,accounts}=await fixture(t,async spec=>{
+    if (spec.env.CODEX_HOME.endsWith(accounts[0].id)) throw new Error('CLI quota limit reached (429)');
+    return {text:'ok'};
+  });
+  const result = await Promise.allSettled(accounts.slice(0,2).map(account=>service.runAgentTurn(account.id,{})));
+  assert.deepEqual(result.map(r=>r.status),['rejected','fulfilled']);
+  const list=await service.action({action:'list'});
+  assert.equal(list.accounts[0].available,false);
+  assert.ok(list.accounts[0].cooldownUntil>Date.now());
+  assert.equal(list.accounts[1].available,true);
+  await assert.rejects(service.reserve({number:4},'never'));
+});

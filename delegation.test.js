@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import vm from 'node:vm';
+import { createCoordinator } from './coordinator.js';
 import { makeService } from './accounts.js';
 import { assertHostApi, missingDelegationApi } from './compat.js';
 import { agentArgs } from './agent-runner.js';
@@ -29,9 +30,13 @@ async function setup(t) {
     run:async () => ({ code:0, stdout:'Logged in using ChatGPT', stderr:'' }),
     runAgent:async spec => ({ argv:agentArgs('codex', spec) }),
   });
+  // makeService refreshes every saved Codex account on startup.
+  while ((await service.action({action:'list'})).accounts.some(a=>a.busy)) {
+    await new Promise(resolve=>setTimeout(resolve,2));
+  }
   const source = await readFile(new URL('./index.js', import.meta.url), 'utf8');
   const scope = {
-    join, randomUUID, assertHostApi, missingDelegationApi, makeService:async () => service,
+    join, randomUUID, createCoordinator, assertHostApi, missingDelegationApi, makeService:async () => service,
     installNativeBridge:async () => ({ models:a => a.models, route:a => 'dsh-subscription-codex-' + a.number }),
   };
   vm.runInNewContext(source.replace(/^import .*;$/gm,'').replace(/^export /gm,''), scope);
@@ -95,4 +100,39 @@ test('unavailable levels do not create a child or take the account', async t => 
   assert.equal(activations.length, 0);
   assert.ok((await delegate({ number:4, model:'plain' })).ok);
   assert.equal(Object.hasOwn(activations[0].agentOptions, 'reasoningEffort'), false);
+});
+
+test('spawn needs a unique exact target and rejects self, busy accounts and conflicting selections',async t=>{
+  const {tool,parent,accounts,activations,service} = await setup(t);
+  await service.action({action:'rename',id:accounts[0].id,name:'#1'},{user:true});
+  const run = options=>tool.execute({action:'spawn',prompt:'test',...options},{agent:parent,accountId:accounts[1].id,messages:[]});
+  for (const bad of [{},{account:'Test'},{number:5},{account:'#1',number:6},{number:6,model:'other'},{number:6,reasoning_effort:'none'},{number:6,cwd:'relative'}])
+    assert.equal((await run(bad)).ok,false);
+  assert.equal(activations.length,0);
+  const result = await run({account:'#1',name:'Backend Engineer',reasoning_effort:'ultra',cwd:process.cwd()});
+  assert.equal(result.account.number,4);
+  assert.equal(activations[0].name,'backend-engineer');
+  assert.equal(activations[0].label,'Backend Engineer');
+  assert.equal(activations[0].cwd,process.cwd());
+  assert.equal(activations[0].agentOptions.reasoningEffort,'ultra');
+  assert.equal(activations[0].prompt[0].text,'test');
+  assert.equal((await run({number:4})).ok,false);
+  assert.equal(activations.length,1);
+});
+
+test('child titles use only the description, agent name or neutral fallback', async t => {
+  const { delegate, activations } = await setup(t);
+  await delegate({ number:4, name:'Backend', description:'  Проверка API  ' });
+  await delegate({ number:5, name:'Ревью', description:'  ' });
+  await delegate({ number:6 });
+  assert.deepEqual(activations.map(a => a.label), ['Проверка API', 'Ревью', 'Subagent']);
+});
+
+test('context fork only passes visible conversation text, never raw tools or runtime messages',async t=>{
+  const {tool,parent,activations} = await setup(t);
+  const messages = [['user','user','original'],['assistant','model','previous'],['user','runtime-context','hidden'],['tool','tool','secret']].map(([role,kind,text])=>({role,source:{kind},content:[{type:'text',text}]}));
+  const result = await tool.execute({action:'spawn',number:6,prompt:'next',fork_context:true},{agent:parent,messages});
+  assert.ok(result.ok);
+  assert.match(activations[0].prompt[0].text,/original.*previous.*next/s);
+  assert.doesNotMatch(activations[0].prompt[0].text,/hidden|secret/);
 });

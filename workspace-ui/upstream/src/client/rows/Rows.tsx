@@ -626,7 +626,7 @@ export function SessionNodeItem({
   const children = row.children ?? []
   const title = displayTitle(node, t)
   const selected = node.id === currentId
-  const [childrenExpanded, setChildrenExpanded] = useState(true)
+  const [childrenExpanded, setChildrenExpanded] = useState(false)
   const childSelected = children.some(child => child.id === currentId)
   const expanded = childSelected || childrenExpanded
   const childGroupId = useId()

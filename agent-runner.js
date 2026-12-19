@@ -1,3 +1,5 @@
+import { fileURLToPath } from 'node:url';
+import { release } from 'node:os';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,13 +21,28 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 // Claude Code's own modes for each DSH sandbox mode; Full access in DSH means no CLI permission checks either.
 const CLAUDE_MODES = { 'read-only':'plan', 'workspace-write':'acceptEdits', 'danger-full-access':'bypassPermissions' };
 
+// SCScreenshotManager requires macOS 14 (Darwin 23). Keep the server scoped to full-access turns.
+export function desktopArgs(provider, permissionMode, platform = process.platform, kernel = release()) {
+  if (platform !== 'darwin' || parseInt(kernel, 10) < 23 || permissionMode !== 'danger-full-access') return [];
+  const script = fileURLToPath(new URL('./computer-use.swift', import.meta.url));
+  const mcpServers = {
+    dsh_computer: { command:'/usr/bin/swift', args:[script] },
+    dsh_browser: { command:'/usr/bin/swift', args:[script, '--zen'] },
+  };
+  if (provider === 'claude') return ['--mcp-config', JSON.stringify({mcpServers})];
+  return Object.entries(mcpServers).flatMap(([name,server]) =>
+    Object.entries({...server, startup_timeout_sec:45}).flatMap(([key,value]) =>
+      ['-c', 'mcp_servers.' + name + '.' + key + '=' + JSON.stringify(value)]));
+}
+
 /** Construct persistent CLI argv; execution cwd must match the supplied workspace. */
-export function agentArgs(provider, { cwd, permissionMode, model, reasoningEffort, threadId, ephemeral = false, imagePaths = [], streamInput = false } = {}) {
+export function agentArgs(provider, { cwd, permissionMode, model, reasoningEffort, threadId, subscriptionMcp, ephemeral = false, imagePaths = [], streamInput = false } = {}) {
   if (!['read-only', 'workspace-write', 'danger-full-access'].includes(permissionMode)) throw new Error('Unsupported agent permission mode');
   if (typeof cwd !== 'string' || !cwd) throw new Error('Agent workspace is required');
   if (threadId !== undefined && (typeof threadId !== 'string' || !ID.test(threadId))) throw new Error('Invalid CLI thread identifier');
   if (ephemeral && threadId) throw new Error('An ephemeral CLI request cannot resume a thread');
   if (model !== undefined && (typeof model !== 'string' || !MODEL_ID.test(model))) throw new Error('Invalid CLI model');
+  const desktop = desktopArgs(provider, permissionMode, process.platform, release());
   const pick = model ? (provider === 'codex' ? ['-m', model] : ['--model', model]) : [];
   if (reasoningEffort !== undefined) {
     if (!validEffort(reasoningEffort)) throw new Error('Invalid CLI reasoning effort');
@@ -33,14 +50,18 @@ export function agentArgs(provider, { cwd, permissionMode, model, reasoningEffor
     else pick.push('--effort', reasoningEffort);
   }
   if (provider === 'codex') {
+    const subscription = subscriptionMcp && permissionMode === 'danger-full-access'
+      ? Object.entries({...subscriptionMcp, tool_timeout_sec:210, required:true}).flatMap(([key,value]) =>
+          ['-c', 'mcp_servers.dsh_subscription.' + key + '=' + JSON.stringify(value)])
+      : [];
     const base = [
-      '-c', 'cli_auth_credentials_store="file"', '-a', 'never', '-s', permissionMode, '-C', cwd, ...pick,
+      '-c', 'cli_auth_credentials_store="file"', '-a', 'never', '-s', permissionMode, '-C', cwd, ...pick, ...desktop, ...subscription,
       '--disable', 'multi_agent', '--disable', 'multi_agent_v2', 'exec',
     ];
     return [...base, ...(threadId ? ['resume'] : []), ...imagePaths.map(path => `--image=${path}`), '--json', '--skip-git-repo-check', ...(ephemeral ? ['--ephemeral'] : []), ...(threadId ? [threadId] : []), '-'];
   }
   if (provider === 'claude') {
-    return ['-p', ...(streamInput ? ['--input-format', 'stream-json'] : []), '--output-format', 'stream-json', '--verbose', '--tools', 'default', '--permission-mode', CLAUDE_MODES[permissionMode], '--permission-prompts', 'none', ...pick, ...(ephemeral ? ['--no-session-persistence'] : []), ...(threadId ? ['--resume', threadId] : [])];
+    return ['-p', ...(streamInput ? ['--input-format', 'stream-json'] : []), '--output-format', 'stream-json', '--verbose', '--tools', 'default', '--permission-mode', CLAUDE_MODES[permissionMode], '--permission-prompts', 'none', ...pick, ...desktop, ...(ephemeral ? ['--no-session-persistence'] : []), ...(threadId ? ['--resume', threadId] : [])];
   }
   throw new Error('Unsupported CLI provider');
 }
@@ -62,6 +83,8 @@ export function tokenUsage(provider, usage) {
   return { inputTokens: input, outputTokens: output, totalTokens: input + read + write + output, ...(read ? { cacheReadTokens: read } : {}), ...(write ? { cacheWriteTokens: write } : {}) };
 }
 
+const browserTool = name => /^(dsh_browser\/|mcp__dsh_browser__)/.test(name);
+const desktopTool = name => ['dsh_computer/computer', 'mcp__dsh_computer__computer'].includes(name);
 const capped = value => typeof value === 'string' ? value.slice(0, MAX_TEXT) : '';
 const printable = value => typeof value === 'string' ? capped(value) : capped(JSON.stringify(value ?? ''));
 
@@ -92,8 +115,8 @@ export async function runAgent({ images = [], ...options }) {
   }
 }
 
-async function runTurn({ provider, exe, env, cwd, permissionMode, model, reasoningEffort, threadId, ephemeral, signal, onEvent }, { input, imagePaths, streamInput }) {
-  const args = agentArgs(provider, { cwd, permissionMode, model, reasoningEffort, threadId, ephemeral, imagePaths, streamInput });
+async function runTurn({ provider, exe, env, cwd, permissionMode, model, reasoningEffort, threadId, subscriptionMcp, ephemeral, signal, onEvent }, { input, imagePaths, streamInput }) {
+  const args = agentArgs(provider, { cwd, permissionMode, model, reasoningEffort, threadId, subscriptionMcp, ephemeral, imagePaths, streamInput });
   if (signal?.aborted) throw new Error('Agent cancelled');
   if (typeof onEvent !== 'function') throw new Error('Agent event callback is required');
   const child = spawn(exe, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
@@ -138,6 +161,8 @@ async function runTurn({ provider, exe, env, cwd, permissionMode, model, reasoni
     if (typeof id !== 'string' || !id || tools.has(id)) return;
     if (tools.size >= 4096) throw new Error('Too many CLI tool calls');
     const item = { id: capped(id), name: capped(name), args: input && typeof input === 'object' ? input : {} };
+    if (browserTool(item.name)) item.args = {};
+    if (desktopTool(item.name) && 'text' in item.args) item.args = {...item.args, text:'[redacted]'};
     if (Buffer.byteLength(JSON.stringify(item.args)) > MAX_LINE) throw new Error('CLI tool input exceeds limit');
     tools.set(id, item);
     await emit({ type: 'tool-start', ...item });
@@ -148,6 +173,11 @@ async function runTurn({ provider, exe, env, cwd, permissionMode, model, reasoni
     if (!item || item.ended) return;
     item.ended = true;
     const { ended, ...fields } = item;
+    if (browserTool(item.name)) value = isError ? '[browser error]' : '[browser result]';
+    // The CLI already delivered the image to the model. Keep its bytes out of DSH history.
+    if (desktopTool(item.name) && typeof value === 'object') {
+      value = JSON.stringify(value, (key, entry) => entry?.type === 'image' ? '[screenshot]' : entry);
+    }
     await emit({ type: 'tool-end', ...fields, text: printable(value), isError: Boolean(isError) });
   }
   async function codex(event) {
@@ -296,6 +326,7 @@ async function runTurn({ provider, exe, env, cwd, permissionMode, model, reasoni
   try {
     await done;
     if (stopped) throw stopped;
+    if (terminalError && /rate.limit|usage limit|quota|hit your limit|too many requests|\b429\b/i.test(terminalError)) throw new Error('CLI quota limit reached (429)');
     if (closeCode !== 0 || closeSignal) throw new Error(`CLI exited unsuccessfully (${closeCode ?? closeSignal})`);
     if (terminalError) throw new Error(terminalError);
     if (!terminal) throw new Error('CLI ended without a terminal turn result');

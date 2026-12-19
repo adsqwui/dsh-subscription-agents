@@ -9,13 +9,14 @@ const providers = ['codex','claude'];
 const names = {codex:'ChatGPT / Codex',claude:'Claude Code'};
 const fail = message => ({ok:false,error:message});
 const ok = value => ({ok:true,...value});
-const LIMIT = 24;
 const FRESH = 6 * 60_000;
 const MODEL_FORMAT = 2;
 const MODELS_FRESH = 6 * 60 * 60_000;
 export function remaining(a, now = Date.now()) {
-  if (!a.usage || now - a.usage.updatedAt >= FRESH || !a.usage.windows.length || a.usage.windows.some(w => now - (w.sampledAt ?? a.usage.updatedAt) >= FRESH || (w.resetAt && w.resetAt <= now))) return undefined;
-  return Math.min(...a.usage.windows.map(w => 100 - w.usedPercent));
+  if (!a.usage || now - a.usage.updatedAt >= FRESH) return undefined;
+  const fresh = a.usage.windows.filter(w =>
+    now - (w.sampledAt ?? a.usage.updatedAt) < FRESH && (!w.resetAt || w.resetAt > now));
+  return fresh.length ? Math.min(...fresh.map(w => 100 - w.usedPercent)) : undefined;
 }
 function eligible(a, provider, now) {
   return a.enabled && a.status === 'ready' && !(a.cooldown > now)
@@ -52,7 +53,7 @@ export async function makeService(root, options = {}) {
     return effort === undefined || selected.reasoning?.efforts?.some(level => level.id === effort);
   }
 
-  function reserve({ id, number, provider, model, reasoningEffort }, childId, signal) {
+  function reserve({ id, number, provider, model, reasoningEffort, immediate = false, excludeId }, childId, signal) {
     const stop = AbortSignal.any([life.signal, AbortSignal.timeout(180_000), ...(signal ? [signal] : [])]);
     return new Promise((resolve, reject) => {
       function finish() {
@@ -67,7 +68,7 @@ export async function makeService(root, options = {}) {
         if (stop.aborted) return cancel();
         const now = Date.now();
         const candidates = db.accounts.filter(a =>
-          a.testPassed === true && eligible(a, provider, now)
+          a.id !== excludeId && a.testPassed === true && eligible(a, provider, now)
           && (id === undefined || a.id === id)
           && (number === undefined || a.number === number)
           && matchesSelection(a, model, reasoningEffort));
@@ -77,7 +78,10 @@ export async function makeService(root, options = {}) {
           return;
         }
         const account = pickAccount(candidates, provider, now);
-        if (!account) return;
+        if (!account) {
+          if (immediate) { finish(); reject(new Error('Account busy')); }
+          return;
+        }
         finish();
         const lease = {
           childId,
@@ -193,20 +197,46 @@ export async function makeService(root, options = {}) {
     if (!valid) { delete a.usage; a.note = 'CLI не подтвердил вход по подписке.'; }
     return valid;
   }
-  async function quota(a, signal) {
-    if (a.provider === 'claude') {
-      try {
-        const usage = claudeUsage(await execute(a,'usage',signal,{input:claudeUsageRequest}));
-        if (usage) a.usage = usage;
-      } catch { /* Keep the previous snapshot when the CLI is unavailable. */ }
-      return;
+  function mergeUsage(a, usage) {
+    if (!usage?.windows?.length) return;
+    const windows = new Map();
+    for (const w of a.usage?.windows ?? []) {
+      windows.set(w.label, {...w, sampledAt:w.sampledAt ?? a.usage.updatedAt});
     }
-    const exe = (await availability())[a.provider];
-    if (!exe) return;
+    for (const w of usage.windows) windows.set(w.label, {...w, sampledAt:usage.updatedAt});
+    a.usage = {...usage, windows:[...windows.values()]};
+  }
+  async function quota(a, signal) {
+    const previous = a.usage;
     try {
-      const usage = await getUsage({exe,argsPrefix:codexPrefix,cwd,env:cliEnv(a.provider,dir(a)),signal});
-      if (usage) a.usage = usage;
+      let usage;
+      if (a.provider === 'claude') {
+        usage = claudeUsage(await execute(a,'usage',signal,{input:claudeUsageRequest,timeout:10_000}));
+      } else {
+        const exe = (await availability())[a.provider];
+        if (!exe || signal.aborted) return;
+        usage = await getUsage({exe,argsPrefix:codexPrefix,cwd,env:cliEnv(a.provider,dir(a)),signal});
+      }
+      // Не затираю более свежее событие CLI ответом начатого раньше запроса.
+      if (!signal.aborted && a.usage === previous) mergeUsage(a,usage);
     } catch { /* An unavailable snapshot is not zero usage. */ }
+  }
+  function watchQuota(a, parent) {
+    const stop = new AbortController();
+    const signal = AbortSignal.any([parent, stop.signal]);
+    let pending;
+    function update() {
+      if (pending || signal.aborted) return;
+      pending = quota(a,signal).finally(() => { pending = undefined; });
+    }
+    const timer = setInterval(update,10_000);
+    timer.unref?.();
+    if (remaining(a) === undefined) update();
+    return () => {
+      clearInterval(timer);
+      stop.abort();
+      return pending;
+    };
   }
   /** Refresh the account's model list; a failed read keeps the previous list. */
   async function catalog(a, signal, force = false) {
@@ -228,12 +258,7 @@ export async function makeService(root, options = {}) {
     if (!await status(a,signal)) return fail(a.note);
     const raw = await execute(a,'infer',signal,{input:prompt,timeout: testing ? 75_000 : callTimeout});
     const reply = inference(a.provider,raw);
-    if (reply.usage) {
-      const previous = a.usage?.windows.filter(w => Date.now() - (w.sampledAt ?? a.usage.updatedAt) < FRESH && (!w.resetAt || w.resetAt > Date.now())) ?? [];
-      const windows = new Map(previous.map(w => [w.label,w]));
-      for (const w of reply.usage.windows) windows.set(w.label,{...w,sampledAt:reply.usage.updatedAt});
-      a.usage = {...reply.usage,windows:[...windows.values()]};
-    }
+    mergeUsage(a,reply.usage);
     await quota(a,signal);
     if (testing) await catalog(a,signal,true);
     if (signal.aborted) return fail('Операция отменена.');
@@ -261,11 +286,13 @@ export async function makeService(root, options = {}) {
     if (!user && !['list','refresh','test','delegate'].includes(body.action)) return fail('Это действие доступно только пользователю в панели.');
     if (body.action === 'list') {
       const av = await availability();
-      return ok({accounts:db.accounts.map(a=>view(a,user)),available:Object.fromEntries(providers.map(p=>[p,Boolean(av[p])]))});
+      return ok({accounts:db.accounts.map(a=>user ? view(a,true) : {
+        ...view(a), remainingPercent:remaining(a) ?? null, cooldownUntil:a.cooldown ?? null,
+        available:Boolean(av[a.provider] && !a.busy && a.testPassed && eligible(a,a.provider,Date.now())),
+      }),available:Object.fromEntries(providers.map(p=>[p,Boolean(av[p])]))});
     }
     if (body.action === 'add') {
-      if (!providers.includes(body.provider) || db.accounts.length >= LIMIT || !(await availability())[body.provider]) return fail('CLI не найден, выбран неверный тип или достигнут предел аккаунтов.');
-      if (db.accounts.length >= LIMIT) return fail('Достигнут предел аккаунтов.');
+      if (!providers.includes(body.provider) || !(await availability())[body.provider]) return fail('CLI не найден, выбран неверный тип.');
       const number = db.next++;
       const a = {id:randomUUID(),number,provider:body.provider,name:cleanName(body.name) || `${names[body.provider]} #${number}`,enabled:false,status:'new'};
       db.accounts.push(a); await persist(); return ok({account:view(a)});
@@ -376,14 +403,12 @@ export async function makeService(root, options = {}) {
       signal.throwIfAborted();
       spec.checkAccess?.();
       let reply;
+      const stopWatching = watchQuota(a,signal);
       try {
         reply = await (options.runAgent ?? runAgent)({ ...spec, provider:a.provider, exe, env:cliEnv(a.provider,dir(a)), signal,
           onEvent:async event=>{
             if (event.type === 'quota' && event.usage?.windows?.length) {
-              const previous = a.usage?.windows ?? [];
-              const windows = new Map(previous.filter(w=>Date.now()-(w.sampledAt ?? a.usage.updatedAt)<FRESH).map(w=>[w.label,w]));
-              for (const w of event.usage.windows) windows.set(w.label,{...w,sampledAt:event.usage.updatedAt});
-              a.usage = {...event.usage,windows:[...windows.values()]};
+              mergeUsage(a,event.usage);
               await persist();
               return;
             }
@@ -393,6 +418,8 @@ export async function makeService(root, options = {}) {
       } catch (error) {
         if (/rate.limit|usage limit|quota|hit your limit|too many requests|\b429\b/i.test(error.message)) a.cooldown = Date.now() + 5*60_000;
         throw error;
+      } finally {
+        await stopWatching();
       }
       a.lastUsed = Date.now();
       a.note = 'Последняя задача агента завершена.';

@@ -460,12 +460,10 @@ window.__ModuleLoader__.load({
       const reset = stamp(win.resetAt);
       return !sample || now - sample >= 6 * 60 * 1000 || account.status === 'error' || (reset !== null && reset <= now);
     }
-    function remaining(account) {
+    function fiveHourWindow(account) {
       const windows = account.usage?.windows;
-      if (account.status !== 'ready' || !Array.isArray(windows)) return null;
-      const window = windows.find(win => win && /^(5\s*h|5 часов)$/.test(typeof win.label === 'string' ? win.label.trim() : ''));
-      if (!window || !Number.isFinite(window.usedPercent) || isStale(account, window, Date.now())) return null;
-      return percentLeft(window.usedPercent);
+      if (!Array.isArray(windows)) return;
+      return windows.find(win => win && /^(5\s*h|5 часов)$/.test(typeof win.label === 'string' ? win.label.trim() : ''));
     }
 
     function SidebarUsage({ wide, t, openPanel }) {
@@ -480,10 +478,10 @@ window.__ModuleLoader__.load({
           const result = await call('list', {}, controller.signal);
           active = false;
           if (controller.signal.aborted) return;
-          setSnapshot(result?.ok && Array.isArray(result.accounts) ? result.accounts : null);
+          if (result?.ok && Array.isArray(result.accounts)) setSnapshot(result.accounts);
         }
         void update();
-        const timer = window.setInterval(update, 20000);
+        const timer = window.setInterval(update, 3000);
         document.addEventListener('visibilitychange', update);
         return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', update); };
       }, [wide]);
@@ -493,15 +491,17 @@ window.__ModuleLoader__.load({
         wide && snapshot?.length > 0 && h('div', { className: 'dsa-footer-rows' }, snapshot.map(account => {
           const provider = providers[account.provider] || t('unknown');
           const name = account.name || provider;
-          const value = remaining(account);
-          const title = `${provider} #${account.number} · ${name} · ${t('fiveHour')}: ${value === null ? t('usageUnknown') : t('left', { percent: value })}`;
+          const win = fiveHourWindow(account);
+          const value = Number.isFinite(win?.usedPercent) ? percentLeft(win.usedPercent) : null;
+          const stale = value !== null && isStale(account, win, Date.now());
+          const title = `${provider} #${account.number} · ${name} · ${t('fiveHour')}: ${value === null ? t('usageUnknown') : t('left', { percent: value })}${stale ? ' · ' + t('usageStale') : ''}`;
           return h('button', { key: account.id, type: 'button', title, 'aria-label': title, onClick: () => openPanel(account.id) },
             h('span', { className:'dsa-dot', 'data-state':account.busy === 'delegate' ? 'busy' : account.enabled ? account.status : 'off' }),
             h('span', { className:'dsa-provider-' + account.provider, 'aria-hidden':true }, h(Icon, { name:account.provider, size:16 })),
             h('span', { className: 'dsa-footer-label' }, name),
-            value !== null && h('span', { className:'dsa-meter', 'aria-hidden':true, 'data-low':value <= 15 },
+            value !== null && h('span', { className:'dsa-meter', 'aria-hidden':true, style:stale ? {opacity:0.45} : undefined, 'data-low':!stale && value <= 15 },
               h('i', { style:{ width:value + '%' } })),
-            h('span', { className: 'dsa-footer-value', 'aria-hidden': true }, value === null ? '—' : `${value}%`));
+            h('span', { className: 'dsa-footer-value', 'aria-hidden': true }, value === null ? '—' : `${stale ? '≈' : ''}${value}%`));
         })));
     }
 
@@ -794,7 +794,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const timer = window.setInterval(() => {
           if (document.visibilityState !== 'hidden' && !actionLock.current) void load();
-        }, rapid ? 1800 : 15000);
+        }, rapid ? 1800 : 3000);
         return () => window.clearInterval(timer);
       }, [rapid]);
 

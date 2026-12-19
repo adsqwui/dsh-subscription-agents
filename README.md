@@ -94,6 +94,19 @@ To work on the code instead, clone the repository and give **Add plugin** the ab
 
 Open the model picker or `/model`, find **Codex · подписка · &lt;name&gt;** or **Claude Code · подписка · &lt;name&gt;**, and pick a model under it. The list comes from the CLI itself (Claude Code's initialize response, Codex's `model/list`), refreshes when you press **Test** or **Refresh**, and otherwise every six hours. A newer Codex CLI lists newer models. The conversation runs through that account only. If its CLI is missing or out of quota, the turn fails; the plugin never falls back to another route or reads API keys. Images in your message go to the CLI with it (PNG, JPEG, GIF or WebP, up to 20, scaled to 2000 px on the long side); other file attachments are not supported yet. See the [model picker spec](spec/subscription-model-picker.md).
 
+### Coordinate subscriptions from Codex
+
+Fully restart DSH after updating the linked plugin. Open a Full access chat with a Codex subscription model. The next CLI turn receives the local `dsh_subscription` MCP server. Ask Codex to find `subscription_agent`, check its own account and split work across the selected profiles. Existing DSH chats can continue after the restart.
+
+```json
+{"action":"spawn","account":"#1","model":"gpt-6.3-astra","reasoning_effort":"ultra","name":"Backend Engineer","prompt":"Review the server handlers.","fork_context":false}
+```
+
+- `list` reports `self`, account names, permanent numbers, model and effort catalogs, availability and recent quota. A display name such as `#1` may differ from the permanent number. Resolve ambiguity with `number` or `id`.
+- `spawn` reserves an exact idle account and returns a DSH `childId` after admission. An optional absolute `cwd` overrides the parent directory. Set `fork_context` to include recent visible conversation text (up to 60,000 characters) in a fresh CLI thread. Default is a clean task.
+- Use `list_agents`, `read`, `send`, `resume`, `stop` and `wait` in the same parent chat. DSH delivers settlement notices while the parent is online. Steering enters the DSH inbox and reaches the next step. A running Codex worker can also check `inbox`, ask a question with `report`, or use `send_peer` after a one-use `grant_peer`.
+- The MCP bridge is scoped to one Codex turn. It exposes no login or profile-management operations. Workers cannot spawn through it. See the [Russian command reference and verification steps](spec/agent-delegation.md#координатор-codex-в-dsh).
+
 ### Delegate work
 
 Ask the lead agent to hand a task off, or let it call `subscription_agent` itself:
@@ -115,9 +128,9 @@ The child chat appears under its parent. Open it to watch progress or to send a 
 
 ## Quota and account choice
 
-Parallel `subscription_agent` calls reserve different accounts before child creation. Omit `id` and `number` for automatic selection, or pass the exact account ID or numeric account number from `action: "list"`. Provider and model filters still apply. If all matches are busy, a call waits up to 180 seconds for a free slot. Follow-ups wait for their own account, never another profile. Cancelling a queued request removes it without running the CLI.
+Parallel `subscription_agent` calls reserve different accounts before child creation. For the legacy DSH `delegate` action, omit `id`, `number` and `account` for automatic selection, or pass the exact account ID or numeric account number from `action: "list"`. Provider and model filters still apply. The legacy action waits up to 180 seconds for a free slot. MCP `spawn` rejects a busy target immediately. Follow-ups wait for their own account, never another profile. Cancelling a queued request removes it without running the CLI.
 
-Every minute the plugin refreshes quota for ready, idle Codex and Claude Code accounts through their CLIs. Claude Code supplies the snapshot through its prompt-free `get_usage` request on supported versions. A snapshot older than six minutes, or one past its reset time, no longer affects the choice. Among enabled accounts, the one with the most headroom in its tightest fresh window wins; accounts with unknown quota come after accounts with known headroom. A quota error is never retried on another account.
+Every minute the plugin refreshes quota for ready, idle Codex and Claude Code accounts through their CLIs. During active turns it polls quota separately every 10 seconds, skips overlapping reads and accepts live quota events. The sidebar checks for updates every 3 seconds and marks stale values with ≈ instead of hiding them. Claude Code supplies the snapshot through its prompt-free `get_usage` request on supported versions. A snapshot older than six minutes, or one past its reset time, no longer affects the choice. Among enabled accounts, the one with the most headroom in its tightest fresh window wins; accounts with unknown quota come after accounts with known headroom. A quota error is never retried on another account.
 
 ## Reasoning effort
 
@@ -156,6 +169,8 @@ The suite runs on Node 22 and 24 on Linux and macOS in CI. It needs no DSH insta
 | File | What it does |
 |---|---|
 | `index.js` | Registers the panel API and the `subscription_agent` tool |
+| `coordinator.js` | Account selection, child management, messages and permission checks |
+| `subscription-mcp.js`, `subscription-stdio.cjs` | Turn-scoped MCP server and local CLI transport |
 | `accounts.js` | Account store, sign-in, tests, quota and account choice |
 | `cli.js` | Spawns the CLIs with isolated environments and parses their output |
 | `agent-runner.js` | Runs one persistent CLI turn and normalizes its events |
@@ -178,3 +193,15 @@ References: [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-inte
 ## License
 
 [MIT](LICENSE). `workspace-ui/` contains code from DeepSeek Harness, also MIT; its notice is kept in [`workspace-ui/LICENSE`](workspace-ui/LICENSE). Not affiliated with DeepSeek, OpenAI or Anthropic.
+
+### Desktop control on macOS
+
+Full-access Codex and Claude Code turns (including child agents) automatically start the local `dsh_computer` stdio MCP server on macOS 14+ with Swift installed. Restart DSH after updating the plugin. Ask the agent to call `computer` with action `status` to check permissions. The `request_permissions` action can show macOS prompts for Screen Recording and Accessibility. Approve only for a trusted host in System Settings → Privacy & Security.
+
+This is a shared local implementation. It can capture the entire main display, click, scroll, send shortcuts and type into the focused app. Screenshots go to the selected model through its CLI. There is no per-app consent dialog. Keep sensitive windows closed and avoid concurrent agents operating the same desktop. The plugin omits image bytes and typed text from its desktop tool events. CLI transcripts and model responses may still contain sensitive information.
+
+### Browser control on macOS
+
+In full-access mode on macOS 14+, Codex and Claude Code use the local `dsh_browser` server and its `browser_zen` tool. Install Zen and restart DSH. Use activate for existing tabs or navigate for an HTTP(S) URL. Take a screenshot before input. Coordinates refer to the Zen window image. This controls the visible browser using your current tabs and logins. Zen chooses the profile for external links. Avoid using the mouse or keyboard during automation.
+
+Screen Recording and Accessibility are required for screenshots and input. DSH omits browser arguments and results from tool events. The selected model receives screenshots, and provider transcripts and replies can contain page data.

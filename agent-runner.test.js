@@ -1,18 +1,19 @@
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, readFile, rm, chmod, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { agentArgs, runAgent, tokenUsage } from './agent-runner.js';
+import { join, dirname, delimiter } from 'node:path';
+import { desktopArgs, agentArgs, runAgent, tokenUsage } from './agent-runner.js';
 
 const UUID = '00000000-0000-4000-8000-000000000001';
 async function fixture(t, lines, suffix = '') {
   const parent = tmpdir(), root = await mkdtemp(join(parent, 'dsh-agent-runner-'));
   t.after(async () => { if (dirname(root) === parent && root.startsWith(join(parent, 'dsh-agent-runner-'))) await rm(root, { recursive:true, force:true }); });
   const exe = join(root,'fake-cli');
-  await writeFile(exe, `#!${process.execPath}\nprocess.stdin.resume();process.stdin.on('end',async()=>{${lines.map(x=>`process.stdout.write(${JSON.stringify(JSON.stringify(x)+'\n')});`).join('')} ${suffix}});\n`);
+  await writeFile(exe, `#!/usr/bin/env node\nprocess.stdin.resume();process.stdin.on('end',async()=>{${lines.map(x=>`process.stdout.write(${JSON.stringify(JSON.stringify(x)+'\n')});`).join('')} ${suffix}});\n`);
   await chmod(exe,0o700);
-  return { exe, cwd:root, env:{PATH:process.env.PATH}, permissionMode:'workspace-write', prompt:'Test fixture' };
+  return { exe, cwd:root, env:{PATH:dirname(process.execPath)+delimiter+process.env.PATH}, permissionMode:'workspace-write', prompt:'Test fixture' };
 }
 
 test('Full access runs Claude Code without permission checks; images switch its input to stream-json', () => {
@@ -33,7 +34,7 @@ test('images reach the CLI: files for Codex (removed afterwards), base64 stream-
       : [{type:'system',subtype:'init',session_id:UUID},{type:'result',subtype:'success',session_id:UUID,result:'Seen',is_error:false}];
     const conf = await fixture(t,done);
     const log = join(conf.cwd,'seen.json');
-    await writeFile(conf.exe,`#!${process.execPath}
+    await writeFile(conf.exe,`#!/usr/bin/env node
 const fs=require('node:fs');let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
 const images=process.argv.filter(a=>a.startsWith('--image=')).map(a=>a.slice(8));
 fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({argv:process.argv.slice(2),input,files:images.map(p=>[p,[...fs.readFileSync(p)]])}));
@@ -274,4 +275,90 @@ test('an oversized Claude Code tool result closes its call', async t => {
   assert.equal(result.text,'Read it');
   const end=events.find(e=>e.type==='tool-end');
   assert.equal(end.id,'t1'); assert.match(end.text,/output omitted/i);
+});
+
+test('desktop MCP is scoped to macOS 14+ full access, with the same server for both CLIs', () => {
+  for (const provider of ['codex','claude']) {
+    for (const mode of ['read-only','workspace-write']) assert.deepEqual(desktopArgs(provider,mode,'darwin','23'),[]);
+    for (const [platform,kernel] of [['linux','6'],['darwin','22']]) assert.deepEqual(desktopArgs(provider,'danger-full-access',platform,kernel),[]);
+  }
+  const [flag,json] = desktopArgs('claude','danger-full-access','darwin','23');
+  assert.equal(flag,'--mcp-config');
+  const server = JSON.parse(json).mcpServers.dsh_computer;
+  assert.equal(server.command,'/usr/bin/swift');
+  assert.match(server.args[0],/\/computer-use\.swift$/);
+  const codex = desktopArgs('codex','danger-full-access','darwin','23');
+  for (const [key,value] of Object.entries(server)) assert.ok(codex.includes('mcp_servers.dsh_computer.'+key+'='+JSON.stringify(value)));
+});
+
+test('desktop tool events omit typed text and screenshot bytes', async t => {
+  const conf = await fixture(t,[
+    {type:'thread.started',thread_id:UUID},
+    {type:'item.completed',item:{type:'mcp_tool_call',id:'1',server:'dsh_computer',tool:'computer',arguments:{action:'type',text:'private-input'},status:'completed',result:{content:[{type:'image',data:'private-image'}]}}},
+    {type:'item.completed',item:{type:'agent_message',id:'2',text:'Done'}},
+    {type:'turn.completed',usage:{input_tokens:1}}
+  ]);
+  const events = [];
+  await runAgent({...conf,provider:'codex',onEvent:event=>events.push(event)});
+  assert.doesNotMatch(JSON.stringify(events),/private-/);
+  assert.match(events.find(e=>e.type==='tool-end').text,/screenshot/);
+});
+
+test('both CLIs use the installed Zen browser via the macOS bridge', () => {
+  const args = ['danger-full-access','darwin','23'];
+  const browser = JSON.parse(desktopArgs('claude',...args)[1]).mcpServers.dsh_browser;
+  assert.equal(browser.command,'/usr/bin/swift');
+  assert.match(browser.args[0], /\/computer-use\.swift$/);
+  assert.deepEqual(browser.args.slice(1),['--zen']);
+  const codex = desktopArgs('codex',...args);
+  for (const [key,value] of Object.entries(browser)) assert.ok(codex.includes('mcp_servers.dsh_browser.'+key+'='+JSON.stringify(value)));
+});
+
+test('browser events hide form fields and page contents for both providers', async t => {
+  const input = {fields:[{value:'private-input'}]};
+  const content = [{type:'text',text:'private-page'}];
+  for (const provider of ['codex','claude']) {
+    const conf = await fixture(t,provider === 'codex' ? [
+      {type:'thread.started',thread_id:UUID},
+      {type:'item.completed',item:{type:'mcp_tool_call',id:'1',server:'dsh_browser',tool:'browser_fill_form',arguments:input,status:'completed',result:{content}}},
+      {type:'item.completed',item:{type:'agent_message',id:'2',text:'Done'}},
+      {type:'turn.completed',usage:{input_tokens:1}}
+    ] : [
+      {type:'assistant',session_id:UUID,message:{content:[{type:'tool_use',id:'1',name:'mcp__dsh_browser__browser_fill_form',input}]}},
+      {type:'user',message:{content:[{type:'tool_result',tool_use_id:'1',content}]}},
+      {type:'result',subtype:'success',result:'Done',session_id:UUID}
+    ]);
+    const events = [];
+    await runAgent({...conf,provider,onEvent:event=>events.push(event)});
+    assert.doesNotMatch(JSON.stringify(events),/private-/);
+    assert.equal(events.find(e=>e.type==='tool-end').text,'[browser result]');
+  }
+});
+
+test('Zen bridge advertises browser controls and rejects non-web navigation', {
+  skip: !desktopArgs('claude','danger-full-access').length
+}, () => {
+  const {command,args} = JSON.parse(desktopArgs('claude','danger-full-access')[1]).mcpServers.dsh_browser;
+  const requests = [
+    {id:1,method:'tools/list'},
+    {id:2,method:'tools/call',params:{name:'browser_zen',arguments:{action:'navigate',url:'file:///tmp'}}}
+  ];
+  const input = requests.map(request => JSON.stringify(request)).join('\n') + '\n';
+  const [list,blocked] = execFileSync(command,args,{input,encoding:'utf8',timeout:45000}).trim().split('\n').map(line => JSON.parse(line).result);
+  assert.equal(list.tools[0].name,'browser_zen');
+  assert.ok(list.tools[0].inputSchema.properties.action.enum.includes('click'));
+  assert.equal(blocked.isError,true);
+  assert.match(blocked.content[0].text,/HTTP/);
+});
+
+test('desktop status points to Zen and browser status reports tab controls without activation', {
+  skip: !desktopArgs('claude','danger-full-access').length
+}, () => {
+  const {mcpServers} = JSON.parse(desktopArgs('claude','danger-full-access')[1]);
+  for (const [server,name] of [['dsh_computer','computer'],['dsh_browser','browser_zen']]) {
+    const {command,args} = mcpServers[server];
+    const input = JSON.stringify({id:1,method:'tools/call',params:{name,arguments:{action:'status'}}}) + '\n';
+    const {result} = JSON.parse(execFileSync(command,args,{input,encoding:'utf8',timeout:45000}));
+    assert.match(result.content[0].text, name === 'computer' ? /mcp__dsh_browser__browser_zen/ : /Zen installed: (true|false), window in front: (true|false).*ctrl\+tab/);
+  }
 });

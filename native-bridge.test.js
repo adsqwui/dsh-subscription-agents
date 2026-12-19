@@ -349,3 +349,19 @@ test('switching models replaces the previous effort with the new model default',
   await ask([turnInput('two')]);
   assert.deepEqual(calls.map(c => c.opts.reasoningEffort), ['ultra','medium']);
 });
+
+test('a settlement notice and agent question can wake a subscription coordinator without new user text', async t=>{
+  const {ask,calls}=await mainChat(t);
+  const history=[turnInput('start'),{role:'assistant',content:[{type:'text',text:'started'}]}];
+  for (const kind of ['subagent-settled','agent-message','subagent-return']) {
+    await ask([...history,turnInput('child update',kind)]);
+    assert.match(calls.at(-1).opts.prompt,/started.*child update$/s);
+  }
+});
+
+test('an inconsistent DSH effort fails before invoking the CLI',async t=>{
+  const {ask,select,calls}=await mainChat(t);
+  select({provider:CODEX,model:codeAccount,reasoningEffort:'ultra'});
+  await assert.rejects(ask([turnInput('task')],{reasoningEffort:'low'}),/differs/);
+  assert.equal(calls.length,0);
+});
