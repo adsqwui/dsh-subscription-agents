@@ -341,14 +341,19 @@ test('Zen bridge advertises browser controls and rejects non-web navigation', {
   const {command,args} = JSON.parse(desktopArgs('claude','danger-full-access')[1]).mcpServers.dsh_browser;
   const requests = [
     {id:1,method:'tools/list'},
-    {id:2,method:'tools/call',params:{name:'browser_zen',arguments:{action:'navigate',url:'file:///tmp'}}}
+    {id:2,method:'tools/call',params:{name:'browser_zen',arguments:{action:'status'}}},
+    {id:3,method:'tools/call',params:{name:'browser_zen',arguments:{action:'navigate',url:'file:///tmp'}}}
   ];
   const input = requests.map(request => JSON.stringify(request)).join('\n') + '\n';
-  const [list,blocked] = execFileSync(command,args,{input,encoding:'utf8',timeout:45000}).trim().split('\n').map(line => JSON.parse(line).result);
+  const [list,status,blocked] = execFileSync(command,args,{input,encoding:'utf8',timeout:45000}).trim().split('\n').map(line => JSON.parse(line).result);
   assert.equal(list.tools[0].name,'browser_zen');
   assert.ok(list.tools[0].inputSchema.properties.action.enum.includes('click'));
   assert.equal(blocked.isError,true);
-  assert.match(blocked.content[0].text,/HTTP/);
+  const installed = status.content[0].text.match(/Zen installed: (true|false)/);
+  assert.ok(installed);
+  assert.equal(blocked.content[0].text, installed[1] === 'true'
+    ? 'Expected an HTTP(S) URL without credentials'
+    : 'Zen is not installed');
 });
 
 test('desktop status points to Zen and browser status reports tab controls without activation', {
