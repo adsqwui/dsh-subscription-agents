@@ -11,13 +11,18 @@ const fail = message => ({ok:false,error:message});
 const ok = value => ({ok:true,...value});
 const LIMIT = 24;
 const FRESH = 6 * 60_000;
+const MODEL_FORMAT = 2;
 const MODELS_FRESH = 6 * 60 * 60_000;
 export function remaining(a, now = Date.now()) {
   if (!a.usage || now - a.usage.updatedAt >= FRESH || !a.usage.windows.length || a.usage.windows.some(w => now - (w.sampledAt ?? a.usage.updatedAt) >= FRESH || (w.resetAt && w.resetAt <= now))) return undefined;
   return Math.min(...a.usage.windows.map(w => 100 - w.usedPercent));
 }
+function eligible(a, provider, now) {
+  return a.enabled && a.status === 'ready' && !(a.cooldown > now)
+    && (!provider || a.provider === provider) && remaining(a, now) !== 0;
+}
 export function pickAccount(accounts, provider, now = Date.now()) {
-  return accounts.filter(a => a.enabled && a.status === 'ready' && !a.busy && !(a.cooldown > now) && (!provider || a.provider === provider) && remaining(a, now) !== 0)
+  return accounts.filter(a => !a.busy && eligible(a, provider, now))
     .sort((a,b) => (remaining(b, now) ?? -1) - (remaining(a, now) ?? -1) || (a.lastUsed ?? 0)-(b.lastUsed ?? 0) || a.number-b.number)[0];
 }
 export async function makeService(root, options = {}) {
@@ -31,6 +36,69 @@ export async function makeService(root, options = {}) {
   try { db = JSON.parse(await readFile(file,'utf8')); } catch(e) { if (e.code !== 'ENOENT') throw e; db = {next:1, accounts:[]}; }
   if (!Number.isSafeInteger(db.next) || db.next < 1 || !Array.isArray(db.accounts) || db.accounts.some(a => !/^[a-f0-9-]{36}$/.test(a.id) || !providers.includes(a.provider))) throw new Error('Invalid subscription account data');
   const active = new Map();
+  const reservations = new Map();
+  const waiting = new Set();
+
+  function dispatch() {
+    for (const tryAssign of waiting) tryAssign();
+  }
+
+  function matchesSelection(account, model, effort) {
+    const models = account.models ?? [];
+    const selected = model === undefined
+      ? models.find(m => m.isDefault) ?? models[0]
+      : models.find(m => m.id === model);
+    if (!selected) return !models.length && (model === undefined || model === 'default') && effort === undefined;
+    return effort === undefined || selected.reasoning?.efforts?.some(level => level.id === effort);
+  }
+
+  function reserve({ id, number, provider, model, reasoningEffort }, childId, signal) {
+    const stop = AbortSignal.any([life.signal, AbortSignal.timeout(180_000), ...(signal ? [signal] : [])]);
+    return new Promise((resolve, reject) => {
+      function finish() {
+        waiting.delete(tryAssign);
+        stop.removeEventListener('abort', cancel);
+      }
+      function cancel() {
+        finish();
+        reject(stop.reason);
+      }
+      function tryAssign() {
+        if (stop.aborted) return cancel();
+        const now = Date.now();
+        const candidates = db.accounts.filter(a =>
+          a.testPassed === true && eligible(a, provider, now)
+          && (id === undefined || a.id === id)
+          && (number === undefined || a.number === number)
+          && matchesSelection(a, model, reasoningEffort));
+        if (!candidates.length) {
+          finish();
+          reject(new Error('Нет подходящего включённого аккаунта с доступной моделью и квотой.'));
+          return;
+        }
+        const account = pickAccount(candidates, provider, now);
+        if (!account) return;
+        finish();
+        const lease = {
+          childId,
+          account: view(account),
+          release() {
+            if (reservations.get(account.id) !== lease) return;
+            reservations.delete(account.id);
+            delete account.busy;
+            dispatch();
+          },
+        };
+        account.busy = 'delegate';
+        reservations.set(account.id, lease);
+        resolve(lease);
+      }
+      waiting.add(tryAssign);
+      stop.addEventListener('abort', cancel, { once:true });
+      tryAssign();
+    });
+  }
+
   const modelAccounts = provider => db.accounts
     .filter(a => a.provider === provider && a.enabled && a.status === 'ready' && a.testPassed === true)
     .map(({id,name,provider,number,models}) => ({id,name,provider,number,models:models ?? []}));
@@ -102,8 +170,11 @@ export async function makeService(root, options = {}) {
       return fail(a.note);
     }).finally(async () => {
       delete a.loginUrl;
-      delete a.busy;
-      try { await persist(); } finally { active.delete(a.id); }
+      try { await persist(); } finally {
+        active.delete(a.id);
+        delete a.busy;
+        dispatch();
+      }
     });
     active.set(a.id,{controller,task,busy});
     return task;
@@ -139,14 +210,14 @@ export async function makeService(root, options = {}) {
   }
   /** Refresh the account's model list; a failed read keeps the previous list. */
   async function catalog(a, signal, force = false) {
-    if (!force && a.models?.length && Date.now() - (a.modelsAt ?? 0) < MODELS_FRESH) return;
+    if (!force && a.modelFormat === MODEL_FORMAT && a.models?.length && Date.now() - (a.modelsAt ?? 0) < MODELS_FRESH) return;
     const exe = (await availability())[a.provider];
     if (!exe) return;
     try {
       const models = a.provider === 'codex'
         ? await getModels({exe,argsPrefix:codexPrefix,cwd,env:cliEnv(a.provider,dir(a)),signal})
         : claudeModels(await execute(a,'models',signal,{input:claudeModelsRequest,timeout:30_000}));
-      if (models?.length) { a.models = models; a.modelsAt = Date.now(); }
+      if (models?.length) { a.models = models; a.modelFormat = MODEL_FORMAT; a.modelsAt = Date.now(); }
     } catch { /* The previous list, or the CLI default model, stays usable. */ }
   }
   async function invoke(a, prompt, signal, testing = false) {
@@ -215,6 +286,8 @@ export async function makeService(root, options = {}) {
     }
     if (body.action === 'toggle' && body.enabled === false) {
       a.enabled = false;
+      reservations.get(a.id)?.release();
+      dispatch();
       const work = active.get(a.id);
       if (work?.busy === 'delegate') work.controller.abort();
       await persist(); return ok({});
@@ -226,11 +299,13 @@ export async function makeService(root, options = {}) {
     }
     if (body.action === 'toggle') {
       if (a.status !== 'ready' || a.testPassed !== true || body.enabled !== true) return fail('Сначала войдите в аккаунт и пройдите проверку CLI.');
-      a.enabled = true; await persist(); return ok({});
+      a.enabled = true; dispatch(); await persist(); return ok({});
     }
     if (body.action === 'login') {
       if (db.accounts.some(x=>x.busy === 'login')) return fail('Сначала завершите предыдущий вход.');
-      a.enabled = false; a.testPassed = false; a.status = 'login'; delete a.usage;
+      a.enabled = false;
+      reservations.get(a.id)?.release();
+      dispatch(); a.testPassed = false; a.status = 'login'; delete a.usage;
       publishCatalogChanges();
       a.note = 'Завершите вход в браузере на этом компьютере.';
       background(start(a,'login',async signal => {
@@ -271,20 +346,35 @@ export async function makeService(root, options = {}) {
     return fail('Неизвестное действие.');
   }
   for (const a of db.accounts) if (a.status === 'login') { a.status='new'; a.note='Прошлый вход был прерван.'; }
-  for (const a of db.accounts) if (a.provider === 'codex' || !a.models?.length) background(refresh(a));
+  for (const a of db.accounts) if (a.provider === 'codex' || !a.models?.length || a.modelFormat !== MODEL_FORMAT) background(refresh(a));
   async function runAgentTurn(id, spec) {
     const a = db.accounts.find(a=>a.id===id);
     if (a && spec.expectedProvider !== undefined && a.provider !== spec.expectedProvider) throw new Error('Аккаунт не относится к выбранному провайдеру.');
     if (!a || !a.enabled || a.status !== 'ready' || a.testPassed !== true) throw new Error('Аккаунт отключён или не прошёл проверку CLI.');
     if (spec.model !== undefined && !a.models?.some(m => m.id === spec.model)) throw new Error('Эта модель недоступна в подписке аккаунта. Выберите другую модель.');
+    if (spec.reasoningEffort !== undefined && (!spec.model || !matchesSelection(a, spec.model, spec.reasoningEffort))) {
+      throw new Error('Выбранный уровень усилия недоступен для этой модели. Обновите список моделей.');
+    }
     if (a.cooldown > Date.now() || remaining(a) === 0) throw new Error('Лимит аккаунта исчерпан. Дождитесь обновления лимитов; другой аккаунт автоматически не используется.');
-    const refreshing = active.get(a.id);
-    if (refreshing?.busy === 'refresh') await refreshing.task;
-    if (!a.enabled || a.status !== 'ready' || a.busy) throw new Error('Аккаунт отключён или занят. Дождитесь завершения текущей операции.');
+    let lease = reservations.get(id);
+    if (!lease || !spec.childId || lease.childId !== spec.childId) {
+      lease = await reserve({ id, model:spec.model, reasoningEffort:spec.reasoningEffort }, spec.childId, spec.signal);
+    }
+    if (reservations.get(id) !== lease) throw new Error('Резерв аккаунта отменён.');
+    if (spec.signal?.aborted || life.signal.aborted) {
+      lease.release();
+      throw spec.signal?.reason ?? life.signal.reason;
+    }
+    // Передаю резерв операции без ожидания и без повторного запуска очереди.
+    reservations.delete(id);
     const result = await start(a,'delegate',async signal => {
+      signal.throwIfAborted();
+      spec.checkAccess?.();
       if (!await status(a,signal)) throw new Error(a.note);
       const exe = (await availability())[a.provider];
       if (!exe) throw new Error(`Не найден официальный CLI: ${names[a.provider]}.`);
+      signal.throwIfAborted();
+      spec.checkAccess?.();
       let reply;
       try {
         reply = await (options.runAgent ?? runAgent)({ ...spec, provider:a.provider, exe, env:cliEnv(a.provider,dir(a)), signal,
@@ -312,8 +402,16 @@ export async function makeService(root, options = {}) {
     if (!result || result.ok === false) throw new Error(result?.error || 'CLI не завершил задачу.');
     return result;
   }
-  return {action, pick:provider=>{const a=pickAccount(db.accounts,provider);return a ? view(a) : undefined;}, modelAccounts, contextWindow, runAgentTurn,
-    hasEnabled:()=>db.accounts.some(a=>a.enabled && a.status==='ready'), async dispose(){clearInterval(interval);life.abort();await Promise.allSettled([...active.values()].map(w=>w.task)); await writes.catch(()=>{});} };
+  return {action, reserve, modelAccounts, contextWindow, runAgentTurn,
+    hasEnabled:()=>db.accounts.some(a=>a.enabled && a.status==='ready'),
+    async dispose() {
+      clearInterval(interval);
+      life.abort();
+      for (const lease of reservations.values()) lease.release();
+      await Promise.allSettled([...active.values()].map(w => w.task));
+      await writes.catch(() => {});
+    },
+  };
 }
 function cleanName(name) { return typeof name === 'string' ? name.replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,70) : ''; }
 export function officialLoginUrl(provider, text) {

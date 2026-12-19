@@ -1,3 +1,4 @@
+import { effortMetadata } from './cli.js'
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 
@@ -41,7 +42,7 @@ function mapUsage(result) {
 }
 
 /** Models the account may pick, as Codex lists them; hidden internal models are left out. */
-function mapModels(result) {
+export function mapModels(result) {
   if (!Array.isArray(result?.data)) return undefined
   const models = []
   for (const row of result.data) {
@@ -49,7 +50,9 @@ function mapModels(result) {
     if (row?.hidden || typeof id !== 'string' || !MODEL_ID.test(id) || models.some(m => m.id === id)) continue
     const name = typeof row.displayName === 'string' && row.displayName.trim() ? row.displayName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : id
     const inputModalities = Array.isArray(row.inputModalities) && row.inputModalities.includes('image') ? ['text', 'image'] : ['text']
-    models.push({ id, name, inputModalities, ...(row.isDefault === true ? { isDefault: true } : {}) })
+    const levels = Array.isArray(row.supportedReasoningEfforts)
+      ? row.supportedReasoningEfforts.map(level => level?.reasoningEffort) : []
+    models.push({ id, name, inputModalities, ...effortMetadata(levels, row.defaultReasoningEffort), ...(row.isDefault === true ? { isDefault: true } : {}) })
     if (models.length === MAX_MODELS) break
   }
   return models.length ? models : undefined

@@ -1,4 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
-  <path d="M9 12h18M9 18h18M9 24h18" stroke="#718096" stroke-width="2.2" stroke-linecap="round"/>
-  <path d="M9 12h13M9 18h8M9 24h16" stroke="#6083D6" stroke-width="3.3" stroke-linecap="round"/>
+<!-- @license lucide-static v1.94.0 - ISC -->
+<svg
+  class="lucide lucide-bot"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="#6377E8"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12 8V4H8" />
+  <rect width="16" height="12" x="4" y="8" rx="2" />
+  <path d="M2 14h2" />
+  <path d="M20 14h2" />
+  <path d="M15 13v2" />
+  <path d="M9 13v2" />
 </svg>

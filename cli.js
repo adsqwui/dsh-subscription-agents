@@ -71,6 +71,20 @@ export function command(provider, op) {
 }
 export const claudeModelsRequest = JSON.stringify({ type:'control_request', request_id:'models', request:{ subtype:'initialize' } }) + '\n';
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/;
+export function validEffort(id) {
+  return typeof id === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(id);
+}
+
+export function effortMetadata(levels, defaultEffort) {
+  if (!Array.isArray(levels)) return {};
+  const ids = [...new Set(levels.filter(validEffort))];
+  if (!ids.length) return {};
+  const efforts = ids.map(id => ({
+    id, name: id === 'xhigh' ? 'XHigh' : id[0].toUpperCase() + id.slice(1),
+  }));
+  return { reasoning: { efforts, ...(ids.includes(defaultEffort) ? { defaultEffort } : {}) } };
+}
+
 /** Models from Claude Code's initialize response, keyed by the full model id; aliases that resolve to one id collapse into it. */
 export function claudeModels(result) {
   const response = readEvents(result.stdout).find(e => e?.type === 'control_response' && e.response?.request_id === 'models')?.response?.response;
@@ -83,7 +97,9 @@ export function claudeModels(result) {
     if (row.value === 'default') { fallback = id; continue; }
     if (models.some(m => m.id === id)) continue;
     const name = typeof row.displayName === 'string' && row.displayName.trim() ? row.displayName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : id;
-    models.push({ id, name, inputModalities:['text','image'] });
+    models.push({ id, name, inputModalities:['text','image'],
+      ...effortMetadata(row.supportsEffort === false ? [] : row.supportedEffortLevels, row.defaultEffort),
+    });
     if (models.length === 50) break;
   }
   const preferred = models.find(m => m.id === fallback);

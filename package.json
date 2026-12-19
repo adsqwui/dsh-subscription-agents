@@ -1,6 +1,6 @@
 {
   "name": "dsh-subscription-agents",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Use local Codex and Claude Code subscription accounts as DeepSeek Harness models and continuable child agents.",
   "keywords": [
     "dsh-plugin",
@@ -46,6 +46,7 @@
     "workspace-ui/icon.svg",
     "workspace-ui/locale/*.json",
     "README.md",
+    "THIRD_PARTY_NOTICES.md",
     "LICENSE",
     "spec"
   ],
@@ -53,10 +54,10 @@
     "test": "node --test *.test.js"
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.3 <0.3.0-0"
+    "dsh": ">=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3 <0.3.0-0"
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {

@@ -72,14 +72,17 @@ function legacyInfo(provider, account) {
 }
 // Before the CLI has listed its models, the account offers one entry that leaves the choice to the CLI.
 const catalogOf = account => account.models?.length ? account.models : [{ id:DEFAULT_MODEL, name:'Модель CLI по умолчанию', inputModalities:['text','image'] }];
-const modelInfo = (provider, model) => ({ provider, id:model.id, name:model.name, inputModalities:model.inputModalities });
+const modelInfo = (provider, model) => ({
+  provider, id:model.id, name:model.name, inputModalities:model.inputModalities,
+  ...(model.reasoning ? { reasoning:model.reasoning } : {}),
+});
 function* textBlock(index, text) {
   yield { type:'block-start', index, blockType:'text' };
   yield { type:'text-delta', index, text };
   yield { type:'block-end', index, block:{ type:'text',text } };
 }
 /** Install continuable native child sessions routed through official CLI turns. */
-export async function installNativeBridge(ctx, service) {
+export async function installNativeBridge(ctx, service, { delegation = true } = {}) {
   const root = join(ctx.profileContext.dir, 'subscription-agents');
   await mkdir(root, { recursive: true, mode: 0o700 });
   const path = join(root, 'native-threads.json');
@@ -129,11 +132,17 @@ export async function installNativeBridge(ctx, service) {
   async function readImages(refs, signal) {
     if (!refs.length) return [];
     const store = ctx.get('attachments');
-    if (!store) throw new Error('Image input needs the DSH attachment service, which is not loaded.');
+    if (typeof store?.readImageRequest !== 'function') throw new Error('Image input needs the DSH attachment service, which is not loaded.');
     const images = [];
     for (const ref of refs) {
       const scale = Math.min(1, IMAGE_EDGE / Math.max(ref.width, ref.height));
-      const target = { width: Math.max(1, Math.round(ref.width * scale)), height: Math.max(1, Math.round(ref.height * scale)), maxBytes: IMAGE_BYTES };
+      const target = {
+        width: Math.max(1, Math.round(ref.width * scale)),
+        height: Math.max(1, Math.round(ref.height * scale)),
+        maxBytes: IMAGE_BYTES,
+        maxImageBytes: IMAGE_BYTES,
+        imageTargetBytes: IMAGE_BYTES,
+      };
       const version = await store.readImageRequest(ref, target, signal);
       images.push({ mediaType: version.mediaType, data: version.data });
     }
@@ -172,6 +181,8 @@ export async function installNativeBridge(ctx, service) {
       if (parseRoute(options.provider)?.number !== undefined && !routed) throw new Error('Подписочный аккаунт недоступен. Проверьте вход и переключатель в панели «Подписочные агенты».');
       const accountId = routed ? routed.id : options.model;
       const cliModel = routed && options.model !== DEFAULT_MODEL ? options.model : undefined;
+      const reasoningEffort = options.reasoningEffort ?? agent.model.current()?.reasoningEffort
+        ?? routed?.models?.find(m => m.id === cliModel)?.reasoning?.defaultEffort;
       const session = agent.session;
       const child = isChild(session);
       const position = ctx.agents.turnBoundaryOf(session);
@@ -224,6 +235,13 @@ export async function installNativeBridge(ctx, service) {
       const operation = Promise.resolve().then(async () => {
         const input = child ? promptOf(options.messages) : chatPromptOf(options.messages);
         return service.runAgentTurn(accountId, {
+          childId: child ? session.id : undefined,
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          checkAccess() {
+            if (ctx.sandboxPolicy.resolve({ session }).mode !== 'danger-full-access') {
+              throw new Error('CLI workspace execution requires Full access.');
+            }
+          },
           cwd, permissionMode: policy.mode, ...(cliModel ? { model: cliModel } : {}), threadId: old?.threadId, expectedProvider:provider, ephemeral:!child,
           prompt: input.prompt, images: await readImages(input.images, signal), signal, onEvent,
         });
@@ -278,7 +296,8 @@ export async function installNativeBridge(ctx, service) {
     if (registration && next.join() !== registered.join()) { registration.replace(next); registered = next; }
     for (const route of next) if (routeProvider(route) === provider) ctx.emit('llm/models-updated', route);
   }
-  ctx.effect(() => ctx.subagents.registerProvider({
+  if (delegation) ctx.effect(() => ctx.subagents.registerProvider({
+    continuable: true,
     name: 'subscription-cli', inheritsParentContext: false,
     capabilities: { agentOptions: true, agentPreset: false, outputSchema: false, depthLimit: true },
     async prepareContinuable({ parent }) {

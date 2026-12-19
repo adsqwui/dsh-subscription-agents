@@ -40,14 +40,16 @@ fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({argv:process.argv.slice(
 ${done.map(x=>`process.stdout.write(${JSON.stringify(JSON.stringify(x)+'\n')});`).join('')}});
 `);
     const images=[{mediaType:'image/png',data:new Uint8Array([1,2,3])},{mediaType:'image/jpeg',data:new Uint8Array([4,5])}];
-    await runAgent({...conf,provider,permissionMode:'danger-full-access',prompt:'Describe',images,onEvent:async()=>{}});
+    await runAgent({...conf,provider,permissionMode:'danger-full-access',prompt:'Describe',reasoningEffort:'high',images,onEvent:async()=>{}});
     return JSON.parse(await readFile(log,'utf8'));
   };
   const codex = await record('codex');
   assert.equal(codex.input,'Describe');
+  assert.ok(codex.argv.includes('model_reasoning_effort="high"'));
   assert.deepEqual(codex.files.map(([p,bytes])=>[p.split('.').pop(),bytes]),[['png',[1,2,3]],['jpg',[4,5]]]);
   for (const [p] of codex.files) await assert.rejects(stat(p),{code:'ENOENT'});
   const claude = await record('claude');
+  assert.equal(claude.argv[claude.argv.indexOf('--effort') + 1], 'high');
   assert(claude.argv.includes('stream-json') && claude.argv[claude.argv.indexOf('--input-format')+1]==='stream-json');
   const message = JSON.parse(claude.input);
   assert.equal(message.type,'user');

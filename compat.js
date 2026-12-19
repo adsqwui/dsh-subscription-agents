@@ -5,20 +5,33 @@ export const REQUIRED_HOST_API = [
   'effect', 'on', 'emit',
   'connection.fetch.register',
   'tools.register',
-  'subagents.startActivation', 'subagents.resolveMaxDepth', 'subagents.registerProvider',
+  'agentDefaultModel.currentSelection',
   'llm.registerAdapter',
   'agents.list', 'agents.get', 'agents.turnBoundaryOf',
   'sandboxPolicy.resolve',
-  'workingDirectory.ensure', 'workingDirectory.get',
+  'workingDirectory.get',
 ];
 
-export function missingHostApi(ctx, required = REQUIRED_HOST_API) {
-  const missing = required.filter(path => {
+export const DELEGATION_API = [
+  'subagents.startActivation', 'subagents.resolveMaxDepth', 'subagents.registerProvider',
+  'workingDirectory.ensure',
+];
+
+function missingMethods(ctx, required) {
+  return required.filter(path => {
     const parts = path.split('.');
     let owner = ctx;
     for (const part of parts.slice(0, -1)) owner = owner?.[part];
     return typeof owner?.[parts.at(-1)] !== 'function';
   });
+}
+
+export function missingDelegationApi(ctx) {
+  return missingMethods(ctx, DELEGATION_API);
+}
+
+export function missingHostApi(ctx, required = REQUIRED_HOST_API) {
+  const missing = missingMethods(ctx, required);
   if (typeof ctx?.profileContext?.dir !== 'string') missing.push('profileContext.dir');
   return missing;
 }

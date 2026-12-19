@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { claudeLimitWindows } from './cli.js';
+import { claudeLimitWindows, validEffort } from './cli.js';
 
 const MAX_PENDING = 2 * 1024 * 1024;
 const MAX_LINE = 1024 * 1024;
@@ -20,13 +20,18 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const CLAUDE_MODES = { 'read-only':'plan', 'workspace-write':'acceptEdits', 'danger-full-access':'bypassPermissions' };
 
 /** Construct persistent CLI argv; execution cwd must match the supplied workspace. */
-export function agentArgs(provider, { cwd, permissionMode, model, threadId, ephemeral = false, imagePaths = [], streamInput = false } = {}) {
+export function agentArgs(provider, { cwd, permissionMode, model, reasoningEffort, threadId, ephemeral = false, imagePaths = [], streamInput = false } = {}) {
   if (!['read-only', 'workspace-write', 'danger-full-access'].includes(permissionMode)) throw new Error('Unsupported agent permission mode');
   if (typeof cwd !== 'string' || !cwd) throw new Error('Agent workspace is required');
   if (threadId !== undefined && (typeof threadId !== 'string' || !ID.test(threadId))) throw new Error('Invalid CLI thread identifier');
   if (ephemeral && threadId) throw new Error('An ephemeral CLI request cannot resume a thread');
   if (model !== undefined && (typeof model !== 'string' || !MODEL_ID.test(model))) throw new Error('Invalid CLI model');
   const pick = model ? (provider === 'codex' ? ['-m', model] : ['--model', model]) : [];
+  if (reasoningEffort !== undefined) {
+    if (!validEffort(reasoningEffort)) throw new Error('Invalid CLI reasoning effort');
+    if (provider === 'codex') pick.push('-c', 'model_reasoning_effort=' + JSON.stringify(reasoningEffort));
+    else pick.push('--effort', reasoningEffort);
+  }
   if (provider === 'codex') {
     const base = [
       '-c', 'cli_auth_credentials_store="file"', '-a', 'never', '-s', permissionMode, '-C', cwd, ...pick,
@@ -87,8 +92,8 @@ export async function runAgent({ images = [], ...options }) {
   }
 }
 
-async function runTurn({ provider, exe, env, cwd, permissionMode, model, threadId, ephemeral, signal, onEvent }, { input, imagePaths, streamInput }) {
-  const args = agentArgs(provider, { cwd, permissionMode, model, threadId, ephemeral, imagePaths, streamInput });
+async function runTurn({ provider, exe, env, cwd, permissionMode, model, reasoningEffort, threadId, ephemeral, signal, onEvent }, { input, imagePaths, streamInput }) {
+  const args = agentArgs(provider, { cwd, permissionMode, model, reasoningEffort, threadId, ephemeral, imagePaths, streamInput });
   if (signal?.aborted) throw new Error('Agent cancelled');
   if (typeof onEvent !== 'function') throw new Error('Agent event callback is required');
   const child = spawn(exe, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });

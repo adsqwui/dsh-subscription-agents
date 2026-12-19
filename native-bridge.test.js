@@ -60,10 +60,18 @@ test('native child bridge records CLI tools without returning executable tool ca
     assert.equal(events[0][1].message.content[0].type,'tool-call');
     assert.equal(events[1][0],'tool/call');assert.equal(events[2][0],'tool/result');
     assert.equal(events[1][1].name,'subscription_cli_shell');
+    assert.equal(turns[0].childId, session.id);
     assert.equal(turns[0].cwd,'/workspace');assert.equal(turns[0].permissionMode,'danger-full-access');
-    await collect();assert.equal(turns[1].threadId,'thread-123');
+    options.messages.push(
+      { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+      turnInput('Agent parent sent a message: Continue', 'agent-message'),
+    );
+    await collect();
+    assert.equal(turns[1].threadId, 'thread-123');
+    assert.equal(turns[1].prompt, 'Agent parent sent a message: Continue');
     assert.equal(JSON.parse(await readFile(join(root,'subscription-agents','native-threads.json'),'utf8'))[session.id].account,account);
     ctx.sandboxPolicy.resolve=()=>({mode:'workspace-write'});
+    assert.throws(turns[0].checkAccess, /Full access/);
     await assert.rejects(collect,/Full access/);
   } finally {
     for (const dispose of effects.reverse()) await dispose?.();
@@ -81,11 +89,11 @@ async function mainChat(t, runner = async (_id, opts) => {
   await opts.onEvent({ type:'thread',id:'transient-thread' });
   await opts.onEvent({ type:'text',text:'Ответ по подписке' });
   return { threadId:'transient-thread' };
-}) {
+}, delegation = true) {
   const root = await mkdtemp(join(tmpdir(),'dsh-native-model-'));
   const effects = [], events = [], calls = [];
   const session = { id:'main-chat', header:{ origin:'user' }, eventAt:()=>({ type:'step/start',data:{ turn:1,step:1 } }), append(...row){ events.push(row); } };
-  let adapter, selection = { provider:CODEX,model:codeAccount }, mode = 'danger-full-access';
+  let adapter, provider, selection = { provider:CODEX,model:codeAccount }, mode = 'danger-full-access';
   const registrations = [], emitted = [];
   const handlers = new Map();
   const agent = { session,model:{ current:()=>selection } };
@@ -93,7 +101,7 @@ async function mainChat(t, runner = async (_id, opts) => {
     agentDefaultModel:{currentSelection:()=>({provider:'deepseek-official',model:'default'})},profileContext:{ dir:root }, effect(fn){ const dispose=fn(); effects.push(dispose); return dispose; }, on(name, handler){ handlers.set(name, handler); },
     agents:{ list:()=>[agent],get:()=>agent,turnBoundaryOf:()=>({ openTurnStartSeq:1,lastStepStartSeq:2 }) },
     sandboxPolicy:{ resolve:()=>({ mode }) },workingDirectory:{ get:()=>'/project' },
-    llm:{ registerAdapter(routes,value){ adapter=value; registrations.push([...routes]); const handle=()=>{}; handle.replace=next=>registrations.push([...next]); return handle; } },subagents:{ registerProvider(){} },
+    llm:{ registerAdapter(routes,value){ adapter=value; registrations.push([...routes]); const handle=()=>{}; handle.replace=next=>registrations.push([...next]); return handle; } },subagents:{ registerProvider(value){ provider = value; } },
     emit:(name,route)=>emitted.push([name,route]),
     get:name=>name==='attachments' ? attachments : undefined,
   };
@@ -112,13 +120,13 @@ async function mainChat(t, runner = async (_id, opts) => {
     contextWindow: async (id,model) => id === claudeAccount && model === 'claude-haiku-5-5' ? 200000 : undefined,
     modelAccounts: provider => accounts.filter(a=>a.provider===provider),
     runAgentTurn(id,opts){ calls.push({ id,opts }); return runner(id,opts); },
-  });
+  }, { delegation });
   async function ask(messages, extra = {}) {
     const chunks=[];
     for await (const chunk of adapter.stream({ ...selection,sessionId:session.id,messages,...extra })) chunks.push(chunk);
     return chunks;
   }
-  return { adapter,ask,calls,events,root,reads,ctx,accounts,bridge,registrations,emitted,handlers,select: next=>{ selection=next; },restrict:()=>{ mode='workspace-write'; } };
+  return { provider,adapter,ask,calls,events,root,reads,ctx,accounts,bridge,registrations,emitted,handlers,select: next=>{ selection=next; },restrict:()=>{ mode='workspace-write'; } };
 }
 
 test('a saved subscription default refreshes the catalog used by blank chats', async t => {
@@ -228,10 +236,10 @@ test('images in the current message reach the CLI, scaled for the request', asyn
   assert.equal(calls[0].opts.prompt,'Что на скрине?');
   assert.equal(calls[0].opts.permissionMode,'danger-full-access');
   assert.equal(JSON.stringify([...calls[0].opts.images].map(i=>({ mediaType:i.mediaType,data:[...i.data] }))),JSON.stringify([{ mediaType:'image/png',data:[4000 % 256,1,2] }]));
-  assert.deepEqual({ ...reads[0].target },{ width:2000,height:500,maxBytes:3_750_000 });
+  assert.deepEqual({ ...reads[0].target },{ width:2000,height:500,maxBytes:3_750_000,maxImageBytes:3_750_000,imageTargetBytes:3_750_000 });
   await ask([{ role:'user',source:{ kind:'user' },content:[{ type:'image',attachment:{ ...image,width:100,height:50 } }] }]);
   assert.equal(calls[1].opts.prompt,'See the attached image.');
-  assert.deepEqual({ ...reads[1].target },{ width:100,height:50,maxBytes:3_750_000 });
+  assert.deepEqual({ ...reads[1].target },{ width:100,height:50,maxBytes:3_750_000,maxImageBytes:3_750_000,imageTargetBytes:3_750_000 });
   await ask([{ role:'user',source:{ kind:'user' },content:[{ type:'text',text:'Дальше' },{ type:'image',attachment:image,offloaded:true }] }]);
   assert.match(calls[2].opts.prompt,/Image shot\.png was removed/);
   assert.equal(calls[2].opts.images.length,0);
@@ -283,4 +291,61 @@ test('a completed CLI message is streamed before the CLI turn ends', async t => 
     for await (const chunk of stream) chunks.push(chunk);
   }
   assert.equal(chunks.filter(c=>c.type==='text-delta').length,1);
+});
+
+test('0.2 prepares continuations only with full access', async t => {
+  const { provider, restrict } = await mainChat(t);
+  const request = { parent: { session: {} } };
+  assert.deepEqual(Object.keys(await provider.prepareContinuable(request)), []);
+  restrict();
+  await assert.rejects(provider.prepareContinuable(request), /Full access/);
+});
+
+test('0.3 accepts a continuable provider without parent history', async t => {
+  const { provider } = await mainChat(t);
+  assert.equal(provider.continuable, true);
+  assert.equal(provider.inheritsParentContext, false);
+  assert.equal(provider.start, undefined);
+});
+
+test('without delegation, models still stream and no child provider registers', async t => {
+  const { provider, ask } = await mainChat(t, undefined, false);
+  assert.equal(provider, undefined);
+  const chunks = await ask([turnInput('Проверка')]);
+  assert.equal(chunks.at(-1).reason.kind, 'stop');
+});
+
+test('a renamed image reader blocks images but not text', async t => {
+  const { ctx, ask, calls } = await mainChat(t);
+  ctx.get = () => ({});
+  const image = { type: 'image', attachment: { width: 1, height: 1 } };
+  await assert.rejects(ask([{ role: 'user', content: [image] }]), /attachment service/);
+  assert.equal(calls.length, 0);
+  await ask([turnInput('Только текст')]);
+  assert.equal(calls.length, 1);
+});
+
+test('model picker, resolution and chat share the same reasoning effort', async t => {
+  const { adapter, accounts, ask, select, calls } = await mainChat(t);
+  const provider = CODEX + '-1';
+  const reasoning = { efforts:[{id:'low', name:'Low'}, {id:'ultra', name:'Ultra'}], defaultEffort:'low' };
+  accounts[0].models = [{ id:'astra', name:'Astra', reasoning }];
+  assert.deepEqual((await adapter.listModels(provider))[0].reasoning, reasoning);
+  assert.deepEqual((await adapter.resolveModel(provider, 'astra')).reasoning, reasoning);
+  select({ provider, model:'astra', reasoningEffort:'ultra' });
+  await ask([turnInput('test')]);
+  assert.equal(calls[0].opts.reasoningEffort, 'ultra');
+});
+
+test('switching models replaces the previous effort with the new model default', async t => {
+  const { accounts, ask, select, calls } = await mainChat(t);
+  const provider = CODEX + '-1';
+  accounts[0].models = ['ultra','medium'].map(id => ({
+    id, reasoning:{ efforts:[{ id, name:id }], defaultEffort:id },
+  }));
+  select({ provider, model:'ultra', reasoningEffort:'ultra' });
+  await ask([turnInput('one')]);
+  select({ provider, model:'medium' });
+  await ask([turnInput('two')]);
+  assert.deepEqual(calls.map(c => c.opts.reasoningEffort), ['ultra','medium']);
 });

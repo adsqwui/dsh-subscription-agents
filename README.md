@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/adsqwui/dsh-subscription-agents/actions/workflows/test.yml"><img alt="tests" src="https://github.com/adsqwui/dsh-subscription-agents/actions/workflows/test.yml/badge.svg"></a>
   <a href="https://www.npmjs.com/package/dsh-subscription-agents"><img alt="npm" src="https://img.shields.io/npm/v/dsh-subscription-agents?color=cb3837&logo=npm"></a>
-  <img alt="DeepSeek Harness 0.2.x" src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-4d6bfe">
+  <img alt="DeepSeek Harness 0.2.x / 0.3.x" src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.x%20%2F%200.3.x-4d6bfe">
   <img alt="Node 22+" src="https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white">
   <img alt="macOS" src="https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/adsqwui/dsh-subscription-agents"></a>
@@ -28,7 +28,7 @@ You already pay for ChatGPT or Claude. DeepSeek Harness is a good place to run a
 
 ## Features
 
-- **Accounts panel.** Add Codex and Claude Code accounts, sign in through the vendor's own browser flow, run a one-word smoke test, then switch delegation on. Rename, refresh, sign out and remove from the same card.
+- **Accounts panel.** Add Codex and Claude Code accounts, sign in through the vendor's own browser flow, run a one-word smoke test, then switch delegation on. Search by name, number or provider, filter by delegation state, and open the ellipsis for models, timestamps, rename, refresh or removal. Icons are bundled locally; see [third-party notices](THIRD_PARTY_NOTICES.md).
 - **Subscriptions in the model picker.** Every tested account is its own provider in the picker (and in `/model`), with the models its CLI lists: Opus, Sonnet, Haiku and Fable for Claude Code, the GPT models your Codex version offers. Pick one, or let the CLI default stand.
 - **Token usage like any other model.** After each turn the plugin hands DSH the token counts the CLI reported (input, cached input, output), so usage stats and themes count subscription turns under the real model id.
 - **Real child agents.** The `subscription_agent` tool starts a native, continuable DSH child chat and returns its name at once. The lead can pass `model` to pick one of the account's models (the `list` action shows them); without it the child runs on the account's default model. The lead gets a completion notice; `send_message` resumes the same account and vendor thread.
@@ -61,7 +61,7 @@ The bridge starts one CLI turn per DSH turn, reads its JSON event stream with bo
 
 | | |
 |---|---|
-| DeepSeek Harness | Desktop **0.2.2-rc.3** or any later **0.2.x**. The manifest declares `engines.dsh: ">=0.2.2-rc.3 <0.3.0-0"`. |
+| DeepSeek Harness | Desktop **0.2.x** from **0.2.2-rc.3**, or **0.3.x** from **0.3.0-rc.1**. |
 | OS | macOS |
 | CLIs | Official `codex` and/or `claude`, already installed and on `PATH` (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` are searched) |
 | Session | **Full access** for agent work and subscription chats |
@@ -115,11 +115,29 @@ The child chat appears under its parent. Open it to watch progress or to send a 
 
 ## Quota and account choice
 
+Parallel `subscription_agent` calls reserve different accounts before child creation. Omit `id` and `number` for automatic selection, or pass the exact account ID or numeric account number from `action: "list"`. Provider and model filters still apply. If all matches are busy, a call waits up to 180 seconds for a free slot. Follow-ups wait for their own account, never another profile. Cancelling a queued request removes it without running the CLI.
+
 Every minute the plugin refreshes quota for ready, idle Codex and Claude Code accounts through their CLIs. Claude Code supplies the snapshot through its prompt-free `get_usage` request on supported versions. A snapshot older than six minutes, or one past its reset time, no longer affects the choice. Among enabled accounts, the one with the most headroom in its tightest fresh window wins; accounts with unknown quota come after accounts with known headroom. A quota error is never retried on another account.
+
+## Reasoning effort
+
+Select a subscription model in the composer. The slider and native effort row share DSH’s per-session selection. Drag to preview, release to apply, or use the arrow keys. Ultra uses a shifting blue-violet gradient and drifting stars, static with reduced motion. Only levels advertised by the selected CLI model are offered. After upgrading, let the account catalog refresh or refresh the account manually.
+
+Codex receives a per-command `model_reasoning_effort` override. Claude Code receives `--effort`. Neither changes global CLI configuration. New and resumed turns use the selected effort. Delegation accepts an optional `reasoningEffort` ID from the selected model’s `reasoning.efforts`. An unsupported level is rejected rather than silently downgraded.
+
+To assign a level at creation, call `subscription_agent` with `{"action":"list"}` and check the target model’s `reasoning.efforts[].id`. For example, on a model offering Ultra:
+
+```json
+{"action":"delegate","provider":"codex","model":"gpt-6.3-astra","reasoningEffort":"ultra","prompt":"Review the design."}
+```
+
+Each child receives its own selection. The result includes `account.reasoningEffort` when the level is explicit or the model declares a default.
 
 ## Compatibility
 
-The plugin accepts every DSH **0.2.x** release and refuses **0.3** until it has been checked against it. The nested sidebar in `workspace-ui/` is a patched build of DSH's MIT-licensed `ui-workspace` package from `dsh-v0.2.2-rc.3` (unchanged upstream through rc.5). To see whether a newer DSH changed it, run this in a DSH source checkout:
+The bridge implements both the 0.2 preparation callback and the 0.3 continuation flag. It sends both image budget formats in one request. When a loaded service lacks delegation methods, the plugin keeps ordinary chats available and removes the delegate action. Missing mandatory methods (including policy checks) still prevent startup. See the [host compatibility spec](spec/host-compatibility.md).
+
+Before enabling another minor release, check the provider contract, image handling and sidebar on that build. The nested sidebar in `workspace-ui/` is a patched build of DSH's MIT-licensed `ui-workspace` package from `dsh-v0.2.2-rc.3` (unchanged upstream through rc.5). To see whether a newer DSH changed it, run this in a DSH source checkout:
 
 ```bash
 git diff --stat dsh-v0.2.2-rc.3 <new-tag> -- packages/client/ui-workspace/src
